@@ -131,6 +131,23 @@ program, so `& $exe` returns before any work is done and reads as a silent
 failure — `Start-Process -Wait` is required. Both were found by running them,
 which is the only way they get found.
 
+**Scans are reduced, never rebuilt.** A layered rebuild (paper + photos +
+1-bit ink stencils, JBIG2) got a 4.8 MB scan to 98 KB with sharp text, and the
+owner rejected it: it is no longer the scan. It is shelved on the
+`shelf/layered-scans` branch. "Pick a size" only resamples and re-encodes the
+original image, and on its own it stops at `SAFE_FLOOR_DPI` (150 dpi, colour),
+the lowest that still looks like the original. Going below is the user's
+choice (`allowDamage`), offered when the safe result misses the target. A
+faithful reduction of a 300 dpi colour scan is roughly 3-5x; promising more
+means degrading the page.
+
+**Greyscale compression garbled every colour JPEG.** PyMuPDF's
+`set_to_gray` relabels a JPEG as one-channel grey and leaves the data
+three-channel, so each page rendered stretched three times across, in stripes.
+Every greyscale rung of "Pick a size" did this and nothing raised.
+`_repair_gray_jpegs` re-encodes them, and the sweep compares pixels. It was
+found only by looking at a rendered page, which is the lesson.
+
 ## State
 
 macOS: complete and installed. Windows: verified on the machine itself. The

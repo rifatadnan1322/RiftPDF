@@ -104,10 +104,19 @@ Under the hood it downsamples images to what the page actually needs, subsets
 fonts, and runs a Ghostscript pass, keeping whichever result is smaller.
 Image-heavy documents typically drop 80–95%.
 
-If a target is physically impossible it says so and reports the smallest it
-could reach, rather than silently producing something unreadable.
+It never damages the pages without asking. On its own it stops at 150 dpi in
+colour, the lowest that still looks like the original, and if that is not
+small enough it says so and offers **Shrink further**, which keeps going
+(down to 30 dpi greyscale) at the cost of visible blur. You can also choose
+that up front. A scan stays the original scan throughout, only resampled and
+re-encoded, so expect a 300 dpi colour scan to shrink about 3–5× while still
+looking the same; a 1.2 MB test page stops at 185 KB.
 
-Measured on a 4-page, 2.1 MB report:
+If a target is physically impossible even then, it says so and reports the
+smallest it could reach, rather than silently producing something unreadable.
+
+Measured on a 4-page, 2.1 MB report, with *Shrink further* chosen (the
+last three rows are below the safe floor):
 
 | Target | Result | Settings chosen |
 |---|---|---|

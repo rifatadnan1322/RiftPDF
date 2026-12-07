@@ -94,8 +94,12 @@ def main() -> int:
 
     out = work / "compressed.pdf"
     try:
+        # Random blocks barely compress, so reaching 120 KB takes settings
+        # below the safe floor: the point here is that image recompression
+        # runs at all, so this asks for "shrink further" outright.
         result = engine.run_command("compress_target", {
-            "input": str(source), "output": str(out), "targetBytes": 120_000})
+            "input": str(source), "output": str(out), "targetBytes": 120_000,
+            "allowDamage": True})
     except Exception as exc:
         print(f"\n  COMPRESSION FAILED: {exc}")
         return 1

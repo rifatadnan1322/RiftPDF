@@ -70,7 +70,7 @@ def run_command(name, payload, on_progress=None):
     previous = getattr(_local, "sink", None)
     _local.sink = sink
     try:
-        fn(payload)
+        _dispatch(name, fn, payload)
     except EngineError:
         raise
     except Exception as exc:
@@ -163,6 +163,164 @@ def save_optimised(doc, out_path, linear=True):
         doc.save(out_path, linear=linear, **kwargs)
     except Exception:
         doc.save(out_path, **kwargs)
+
+
+def is_protected(path, password=None):
+    """True when the file carries encryption: an open password, or only an
+    owner password that restricts printing, copying or editing. False for
+    anything that is not a PDF at all, such as a Word document."""
+    try:
+        with pikepdf.open(path, password=password or "") as pdf:
+            return bool(pdf.is_encrypted)
+    except pikepdf.PasswordError:
+        return True
+    except Exception:
+        pass
+    # qpdf could not read it; MuPDF repairs more, so ask it before deciding.
+    try:
+        doc = pymupdf.open(path)
+    except Exception:
+        return False
+    try:
+        return bool(doc.needs_pass or doc.is_encrypted)
+    finally:
+        doc.close()
+
+
+def write_with_encryption_of(original, password, plain, out, extra=None):
+    """Write plain to out, encrypted exactly as original is.
+
+    PyMuPDF drops the encryption of an authenticated document when it saves
+    it, and Ghostscript never writes any. qpdf's copy-encryption carries over
+    the original's encryption dictionary and key, so the result opens with the
+    same user and owner passwords and keeps the same permissions, even when
+    only the user password was supplied. extra adds qpdf job options, such as
+    linearisation. Raises rather than leave out unprotected."""
+    original, plain, out = os.fspath(original), os.fspath(plain), os.fspath(out)
+    try:
+        job = pikepdf.Job({
+            "inputFile": plain,
+            "outputFile": out,
+            "copyEncryption": original,
+            "encryptionFilePassword": password or "",
+            **(extra or {}),
+        })
+        job.run()
+        if job.exit_code not in (0, 3):   # 3: finished with warnings
+            raise RuntimeError(f"qpdf exited with {job.exit_code}")
+        if not is_protected(out):
+            raise RuntimeError("the written file is not encrypted")
+        with pikepdf.open(out, password=password or "") as check:
+            check.pages[0]                # opens and decrypts with the password
+    except Exception as e:
+        if os.path.exists(out):
+            os.remove(out)
+        raise EngineError(
+            "Could not keep this PDF's password protection on the new copy, "
+            f"so nothing was written: {e}")
+
+
+# Commands whose purpose is to change the protection itself.
+PROTECTION_EXEMPT = {"encrypt", "decrypt"}
+
+
+def _protection_source(name, payload):
+    """(path, password) of the protected PDF this command reads, or None.
+
+    A merge of several files takes the protection of the first protected one."""
+    if name in PROTECTION_EXEMPT:
+        return None
+    if name == "merge":
+        for item in payload.get("inputs") or []:
+            path = item if isinstance(item, (str, os.PathLike)) else item.get("path")
+            pw = None if isinstance(item, (str, os.PathLike)) else item.get("password")
+            if path and is_protected(path, pw):
+                return path, pw
+        return None
+    for key, pw in (("input", payload.get("password")), ("base", None)):
+        path = payload.get(key)
+        if isinstance(path, (str, os.PathLike)) and is_protected(path, pw):
+            return path, pw
+    return None
+
+
+def _writes_pdf(name, payload):
+    out = payload.get("output")
+    return name == "split" or (
+        isinstance(out, (str, os.PathLike)) and os.fspath(out).lower().endswith(".pdf"))
+
+
+def _dispatch(name, fn, payload):
+    """Run a command, then give every PDF it wrote the protection of the PDF it
+    read.
+
+    Nearly every command saves through PyMuPDF, which drops the encryption of a
+    document opened with its password, so a protected file used to come back
+    unprotected from watermarking, redaction, page edits and the rest. Fixing
+    that here covers every command, including ones written later. The result
+    is held back until the protection is on, and a command that cannot keep it
+    fails instead of handing back an open copy."""
+    source = _protection_source(name, payload) if _writes_pdf(name, payload) else None
+    if source is None:
+        fn(payload)
+        return
+
+    previous = getattr(_local, "sink", None)
+
+    def forward(obj):
+        if previous is not None:
+            previous(obj)
+        else:
+            sys.stdout.write(json.dumps(obj) + "\n")
+            sys.stdout.flush()
+
+    held, failed = [], []
+
+    def hold(obj):
+        kind = obj.get("type")
+        if kind == "result":
+            held.append(obj)
+            return
+        if kind == "error":
+            failed.append(obj)
+        forward(obj)
+
+    _local.sink = hold
+    try:
+        fn(payload)
+    finally:
+        _local.sink = previous
+    if failed:
+        for obj in held:
+            forward(obj)
+        return
+
+    if name == "split":
+        outputs = [f for obj in held for f in obj.get("files") or []
+                   if os.fspath(f).lower().endswith(".pdf")]
+    else:
+        outputs = [payload["output"]]
+    original, password = source
+    extra = {"linearize": "", "objectStreams": "generate"} if name == "linearize" else None
+    for out in outputs:
+        if not os.path.exists(out) or is_protected(out):
+            continue
+        plain = os.fspath(out) + ".plain.pdf"
+        os.replace(out, plain)
+        try:
+            write_with_encryption_of(original, password, plain, out, extra)
+        finally:
+            if os.path.exists(plain):
+                os.remove(plain)
+
+    if name == "merge":
+        for obj in held:
+            obj["note"] = " ".join(filter(None, [
+                obj.get("note"),
+                f"The merged file is protected like {os.path.basename(os.fspath(original))}: "
+                "it opens with that file's password."]))
+    for obj in held:
+        forward(obj)
 
 
 # A GUI app inherits a minimal PATH — from launchd on macOS, and on Windows the
@@ -321,12 +479,60 @@ def _recompress_images(doc, target_dpi, quality, grayscale=False, report=None):
               "message": f"Image recompression unavailable: {exc}"})
         return 0
     _recompress_images.last_error = None
+    if grayscale:
+        _repair_gray_jpegs(doc, quality)
     if report:
         report(0.9, "Recompressing images")
     return 0
 
 
 _recompress_images.last_error = None
+
+
+def _jpeg_components(data):
+    """Number of colour components a JPEG stream holds, from its frame header."""
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return data[i + 9]
+        i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    return None
+
+
+def _repair_gray_jpegs(doc, quality):
+    """Make every colour JPEG in a greyscale pass really greyscale.
+
+    PyMuPDF's set_to_gray relabels a JPEG as one-channel grey but leaves the
+    data three-channel, so every viewer read colour bytes as grey: pages came
+    out stretched three times across, in stripes. That was what every
+    greyscale rung of "Pick a size" produced. Re-encode them as true grey."""
+    from PIL import Image
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_get_key(xref, "Subtype")[1] != "/Image":
+                continue
+            if "DCTDecode" not in doc.xref_get_key(xref, "Filter")[1]:
+                continue
+            if doc.xref_get_key(xref, "Decode")[0] != "null":
+                continue
+            raw = doc.xref_stream_raw(xref)
+            if _jpeg_components(raw) != 3:
+                continue
+            buf = io.BytesIO()
+            Image.open(io.BytesIO(raw)).convert("L").save(
+                buf, "JPEG", quality=int(quality), optimize=True)
+            doc.update_stream(xref, buf.getvalue(), compress=False)
+            doc.xref_set_key(xref, "Filter", "/DCTDecode")
+            doc.xref_set_key(xref, "DecodeParms", "null")
+            doc.xref_set_key(xref, "ColorSpace", "/DeviceGray")
+        except Exception:
+            continue
 
 
 def _compress_pass(src, out, dpi, quality, grayscale, gs_preset,
@@ -337,7 +543,12 @@ def _compress_pass(src, out, dpi, quality, grayscale, gs_preset,
         if report:
             report(frac, msg)
 
-    say(0.02, "Opening document")
+    # Every save below writes an unencrypted file; the original's protection
+    # goes back on at the end.
+    original = src
+    protected = is_protected(src, password)
+
+    say(0.04, "Opening document")
     doc = open_doc(src, password)
 
     _recompress_images(doc, dpi, quality, grayscale,
@@ -397,12 +608,23 @@ def _compress_pass(src, out, dpi, quality, grayscale, gs_preset,
     say(0.97, "Finishing")
     if os.path.exists(out):
         os.remove(out)
-    shutil.move(best, out)
-    for leftover in (out + ".stage1.pdf", out + ".stage2.pdf"):
-        if os.path.exists(leftover):
-            os.remove(leftover)
+    try:
+        if protected:
+            write_with_encryption_of(original, password, best, out)
+        else:
+            shutil.move(best, out)
+    finally:
+        for leftover in (out + ".stage1.pdf", out + ".stage2.pdf"):
+            if os.path.exists(leftover):
+                os.remove(leftover)
     return os.path.getsize(out)
 
+
+# Lowest resolution "Pick a size" goes to on its own. Measured on a 300 dpi
+# colour scan: at 150 dpi, quality 74, the page is the same image, slightly
+# softer (about 34 dB from the original); below it small print starts to blur
+# and the damage is plain to see.
+SAFE_FLOOR_DPI = 150
 
 # quality ladder walked when hunting for a target size, best first
 TARGET_LADDER = [
@@ -420,7 +642,9 @@ def cmd_compress_target(p):
     """Compress until the file lands under a size the user asked for.
 
     Walks a quality ladder by binary search — each rung is a full compression
-    attempt — and keeps the highest quality that still fits."""
+    attempt — and keeps the highest quality that still fits. It stops at
+    SAFE_FLOOR_DPI unless allowDamage is set; stoppedSafe in the result says
+    the floor is what kept the target out of reach."""
     src, out = p["input"], p["output"]
     target = int(p["targetBytes"])
     password = p.get("password")
@@ -434,8 +658,18 @@ def cmd_compress_target(p):
     if before <= target:
         progress(0.3, "Already under target — optimising losslessly")
         doc = open_doc(src, password)
-        save_optimised(doc, out)
-        doc.close()
+        if is_protected(src, password):
+            plain = out + ".plain.pdf"
+            save_optimised(doc, plain)
+            doc.close()
+            try:
+                write_with_encryption_of(src, password, plain, out)
+            finally:
+                if os.path.exists(plain):
+                    os.remove(plain)
+        else:
+            save_optimised(doc, out)
+            doc.close()
         after = os.path.getsize(out)
         if after > before:
             shutil.copyfile(src, out)
@@ -448,24 +682,37 @@ def cmd_compress_target(p):
                note="The file was already under the target, so nothing was resampled.")
         return
 
-    ladder = [rung for rung in TARGET_LADDER if allow_gray or not rung[3]]
+    # Unless the user has chosen to shrink further, the search stops at the
+    # last rung that still looks like the original. Below it the pages are
+    # visibly blurred, so going there is the user's decision, never ours.
+    allow_damage = bool(p.get("allowDamage"))
+    ladder = [rung for rung in TARGET_LADDER
+              if (allow_damage or rung[0] >= SAFE_FLOOR_DPI)
+              and (allow_gray or not rung[3])]
     attempt_dir = tempfile.mkdtemp(prefix="riftpdf-target-")
     attempts = 0
     best_fit = None          # (size, index, path) — highest quality that fits
     smallest = None          # (size, index, path) — fallback if nothing fits
 
+    # The number of attempts is not known in advance, so the bar fills each
+    # step by a share of what is left, and never moves backwards.
+    shown = [0.03]
+
+    def step(share, message):
+        shown[0] = min(0.95, shown[0] + (0.95 - shown[0]) * share)
+        progress(shown[0], message)
+
     try:
         lo, hi = 0, len(ladder) - 1
         while lo <= hi:
             mid = (lo + hi) // 2
-            dpi, quality, gs_preset, gray = ladder[mid]
             attempts += 1
             candidate = os.path.join(attempt_dir, f"try{attempts}.pdf")
-            base = 0.05 + 0.85 * (attempts - 1) / 5.0
+            dpi, quality, gs_preset, gray = ladder[mid]
+            label = f"{dpi} dpi"
 
-            def report(frac, msg, _base=base, _dpi=dpi):
-                progress(min(0.95, _base + 0.16 * frac),
-                         f"Trying {_dpi} dpi — {msg.lower()}")
+            def report(frac, msg, _label=label):
+                step(0.05, f"Trying {_label} — {msg.lower()}")
 
             size = _compress_pass(src, candidate, dpi, quality, gray, gs_preset,
                                   password=password,
@@ -473,8 +720,7 @@ def cmd_compress_target(p):
                                   flatten=bool(p.get("flattenAnnotations")),
                                   report=report)
 
-            progress(min(0.95, base + 0.16),
-                     f"{human(size)} at {dpi} dpi (target {human(target)})")
+            step(0.05, f"{human(size)} with {label} (target {human(target)})")
 
             if smallest is None or size < smallest[0]:
                 smallest = (size, mid, candidate)
@@ -488,23 +734,36 @@ def cmd_compress_target(p):
 
         chosen = best_fit or smallest
         size, index, path = chosen
-        dpi, quality, _, gray = ladder[index]
         shutil.copyfile(path, out)
 
         after = os.path.getsize(out)
         hit = after <= target
+        dpi, quality, _, gray = ladder[index]
         settings = f"{dpi} dpi, quality {quality}" + (", greyscale" if gray else "")
+        damaged = dpi < SAFE_FLOOR_DPI or gray
+        # True when stopping at the safe floor is what kept the target out of
+        # reach, so the app can offer to shrink further.
+        stopped_safe = not hit and not allow_damage
         note = None
-        if not hit:
+        if stopped_safe:
+            note = (f"Could not reach {human(target)} without visibly damaging the pages. "
+                    f"{human(after)} is as small as it goes while still looking like the "
+                    f"original ({dpi} dpi). Choose \u201cShrink further\u201d to go below "
+                    "that; the pages will come out blurred.")
+        elif not hit:
             note = (f"Could not reach {human(target)} without destroying the pages. "
                     f"{human(after)} is the smallest this document goes while staying readable. "
-                    "Removing pages or exporting as images would go further.")
+                    "Removing pages would go further.")
+        elif damaged:
+            note = (f"{human(before)} \u2192 {human(after)}. To fit, the pages went down to "
+                    f"{dpi} dpi{' in greyscale' if gray else ''}: expect visible blur, and "
+                    "small print may be hard to read.")
 
         result(before=before, after=after, beforeHuman=human(before),
                afterHuman=human(after), targetBytes=target, targetHuman=human(target),
                hitTarget=hit, attempts=attempts, settings=settings, output=out,
                ratio=round(100.0 * (before - after) / before, 1) if before else 0.0,
-               note=note)
+               note=note, damaged=damaged, stoppedSafe=stopped_safe)
     finally:
         shutil.rmtree(attempt_dir, ignore_errors=True)
 
@@ -2337,7 +2596,7 @@ def main():
         emit({"type": "error", "message": f"Bad payload: {e}"})
         return 2
     try:
-        fn(payload)
+        _dispatch(name, fn, payload)
         return 0
     except EngineError as e:
         emit({"type": "error", "message": str(e)})

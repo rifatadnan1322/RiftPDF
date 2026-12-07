@@ -41,7 +41,10 @@ PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/$
 echo "▸ Fetching Python ${PY_VERSION} (${PY_ARCH})…"
 DOWNLOAD="$(mktemp -d)"
 trap 'rm -rf "$DOWNLOAD"' EXIT
-curl --fail --location --silent --show-error -o "$DOWNLOAD/python.tar.gz" "$PY_URL"
+# A stalled connection otherwise waits forever, silently.
+curl --fail --location --silent --show-error --connect-timeout 30 \
+     --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 5 \
+     -o "$DOWNLOAD/python.tar.gz" "$PY_URL"
 ACTUAL="$(shasum -a 256 "$DOWNLOAD/python.tar.gz" | cut -d' ' -f1)"
 if [ "$ACTUAL" != "$PY_SHA" ]; then
   echo "Python download does not match its published checksum — refusing to use it."
