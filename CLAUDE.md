@@ -5,6 +5,7 @@ Qt application for Windows and Linux, both driving the same Python engine.
 
 ```
 engine/riftpdf_engine.py   the engine — 40 commands, all the PDF work
+engine/jbig2/              RiftPDF's own lossless JBIG2 encoder, a C extension
 Sources/RiftPDF/           macOS app (SwiftUI + PDFKit), ~7,000 lines
 qt/riftpdf_qt/             Windows and Linux app (PySide6)
 tools/selfcheck.py         proves compression and OCR work on this machine
@@ -130,6 +131,41 @@ quotes out of an inline JSON argument before the program sees it, so
 program, so `& $exe` returns before any work is done and reads as a silent
 failure — `Start-Process -Wait` is required. Both were found by running them,
 which is the only way they get found.
+
+**Scans are compressed in layers, and the layers are easy to damage.**
+`compress_target` rebuilds a scanned page as paper + photos + 1-bit ink
+stencils (the `mrc_*` functions). Four things each cost a round of debugging:
+
+- PyMuPDF's `rewrite_images` re-encodes every JPEG it is allowed to touch,
+  resampled or not. Run after the layers are in, it silently compressed the
+  photo and paper layers a second time, which also made the rungs come out of
+  size order. The final pass runs with `lossy=False, bitonal=False`.
+- Mask polarity differs by filter. A CCITT stencil (BlackIs1 false) needs
+  `Decode [1 0]`; a JBIG2 one needs no Decode at all, because the JBIG2 filter
+  already hands back 0 for ink. Getting either wrong paints the paper and
+  leaves the text blank, and only a render shows it.
+- Grey levels must be voted per stroke, not per pixel. By pixels, a page of
+  black text outvoted a grey address line, which came out half black and half
+  missing. Colour is then smoothed over a neighbourhood, or a scanner's colour
+  fringe on navy letters becomes a teal ink of its own.
+- Anything left in the low-resolution paper layer spreads: photos and the haze
+  round ink are cut out of it and filled from the paper around them.
+
+Never use JBIG2's lossy symbol mode: it substitutes look-alike characters.
+The encoder only writes lossless generic regions. Text below 150 dpi breaks
+up, so no rung goes lower. Check renders in PDFKit too, not just MuPDF.
+
+**Greyscale compression garbled every colour JPEG.** PyMuPDF's
+`set_to_gray` relabels a JPEG as one-channel grey and leaves the data
+three-channel, so each page rendered stretched three times across, in stripes.
+Every greyscale rung of "Pick a size" did this and nothing raised.
+`_repair_gray_jpegs` re-encodes them, and the sweep compares pixels. It was
+found only by looking at a rendered page, which is the lesson.
+
+**PyInstaller cannot see the engine's imports.** The engine is added to the
+Windows bundle as a data file, so every module it needs -- numpy, cv2,
+riftpdf_jbig2 -- has to be a `--hidden-import`. CI makes the packaged .exe
+compress a scan, because that is the only place a missing one would show.
 
 ## State
 

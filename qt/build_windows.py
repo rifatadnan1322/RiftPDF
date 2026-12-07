@@ -116,8 +116,19 @@ def main() -> int:
         "--hidden-import", "pikepdf",
         "--hidden-import", "openpyxl",
         "--hidden-import", "PIL",
+        # the engine goes in as a data file, so PyInstaller never reads its
+        # imports: layered scan compression needs these named outright
+        "--hidden-import", "numpy",
+        "--hidden-import", "cv2",
         "--collect-submodules", "pdf2docx",
     ]
+    try:
+        import riftpdf_jbig2  # noqa: F401
+        command += ["--hidden-import", "riftpdf_jbig2"]
+    except ImportError:
+        print("note: riftpdf_jbig2 is not installed, so scans will be stored with "
+              "CCITT G4 (lossless, about a third larger). "
+              "Install it with: python -m pip install ./engine/jbig2")
     if os.name == "nt":
         # winsdk loads its namespaces as separate extension modules at run
         # time, so nothing static points at them and PyInstaller would leave

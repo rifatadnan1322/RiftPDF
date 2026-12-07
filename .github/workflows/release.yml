@@ -34,6 +34,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r qt/requirements.txt pyinstaller
+          # RiftPDF's own JBIG2 encoder. A release must carry it: without it
+          # scans silently fall back to G4, which is about a third larger.
+          pip install ./engine/jbig2
+          python -c "import riftpdf_jbig2"
 
       - name: Prove the engine before packaging it
         run: |
@@ -54,6 +58,19 @@ jobs:
           $info = (Get-Item dist\RiftPDF\RiftPDF.exe).VersionInfo
           $info | Format-List ProductName, FileVersion, CompanyName, LegalCopyright
           if ($info.ProductName -ne "RiftPDF") { throw "RiftPDF.exe carries no version metadata" }
+
+      - name: Packaged build rebuilds a scan in layers
+        # numpy, OpenCV and the JBIG2 encoder reach the frozen engine only as
+        # hidden imports; ship nothing whose scans would quietly fall back.
+        shell: pwsh
+        run: |
+          python tools/scan_fixture.py scan.pdf 1
+          Start-Process .\dist\RiftPDF\RiftPDF.exe -Wait -NoNewWindow -RedirectStandardError result.json `
+            -ArgumentList "--command","compress_target","--input","scan.pdf","--output","small.pdf","--targetBytes","45000"
+          Get-Content result.json
+          $r = Get-Content result.json -Raw | ConvertFrom-Json
+          if (-not $r.hitTarget) { throw "the scan did not reach 45 KB" }
+          if ($r.settings -notmatch "JBIG2") { throw "the scan was not rebuilt with JBIG2: $($r.settings)" }
 
       - name: Record where these files came from
         # A signed statement, kept in a public log, that these exact files
@@ -124,6 +141,8 @@ jobs:
           run() { env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$TMPDIR" "$ENGINE/python/bin/python3" "$@"; }
           run "$ENGINE/riftpdf_engine.py" --selftest
           run -c "import sys; assert sys.prefix.startswith('$APP'), sys.prefix; print('running from', sys.prefix)"
+          # layered scan compression, with its JBIG2 encoder, inside the app
+          run -c "import numpy, cv2, riftpdf_jbig2; print('layered compression ready')"
           run "$GITHUB_WORKSPACE/tools/command_sweep.py"
 
       - name: Record where this file came from

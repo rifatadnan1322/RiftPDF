@@ -36,7 +36,7 @@ Qt Project.
 | shiboken6 | 6.11.2 | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only |
 | pikepdf | 10.13.0.post1 | MPL-2.0 |
 | Pillow | 12.3.0 | MIT-CMU |
-| numpy | 2.5.3 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 |
+| numpy | 2.5.4 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 |
 | lxml | 6.1.3 | BSD-3-Clause |
 | opencv-python-headless | 5.0.0.93 | Apache-2.0 |
 | fonttools | 4.64.0 | MIT |

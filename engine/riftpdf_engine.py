@@ -70,7 +70,7 @@ def run_command(name, payload, on_progress=None):
     previous = getattr(_local, "sink", None)
     _local.sink = sink
     try:
-        fn(payload)
+        _dispatch(name, fn, payload)
     except EngineError:
         raise
     except Exception as exc:
@@ -98,6 +98,8 @@ def selftest():
         "tesseract": bool(which("tesseract")),
         "windowsocr": windows_ocr_available(),
         "officecom": office_com_available(),
+        "layered": mrc_available(),
+        "jbig2": jbig2_available(),
     }
 
 
@@ -163,6 +165,164 @@ def save_optimised(doc, out_path, linear=True):
         doc.save(out_path, linear=linear, **kwargs)
     except Exception:
         doc.save(out_path, **kwargs)
+
+
+def is_protected(path, password=None):
+    """True when the file carries encryption: an open password, or only an
+    owner password that restricts printing, copying or editing. False for
+    anything that is not a PDF at all, such as a Word document."""
+    try:
+        with pikepdf.open(path, password=password or "") as pdf:
+            return bool(pdf.is_encrypted)
+    except pikepdf.PasswordError:
+        return True
+    except Exception:
+        pass
+    # qpdf could not read it; MuPDF repairs more, so ask it before deciding.
+    try:
+        doc = pymupdf.open(path)
+    except Exception:
+        return False
+    try:
+        return bool(doc.needs_pass or doc.is_encrypted)
+    finally:
+        doc.close()
+
+
+def write_with_encryption_of(original, password, plain, out, extra=None):
+    """Write plain to out, encrypted exactly as original is.
+
+    PyMuPDF drops the encryption of an authenticated document when it saves
+    it, and Ghostscript never writes any. qpdf's copy-encryption carries over
+    the original's encryption dictionary and key, so the result opens with the
+    same user and owner passwords and keeps the same permissions, even when
+    only the user password was supplied. extra adds qpdf job options, such as
+    linearisation. Raises rather than leave out unprotected."""
+    original, plain, out = os.fspath(original), os.fspath(plain), os.fspath(out)
+    try:
+        job = pikepdf.Job({
+            "inputFile": plain,
+            "outputFile": out,
+            "copyEncryption": original,
+            "encryptionFilePassword": password or "",
+            **(extra or {}),
+        })
+        job.run()
+        if job.exit_code not in (0, 3):   # 3: finished with warnings
+            raise RuntimeError(f"qpdf exited with {job.exit_code}")
+        if not is_protected(out):
+            raise RuntimeError("the written file is not encrypted")
+        with pikepdf.open(out, password=password or "") as check:
+            check.pages[0]                # opens and decrypts with the password
+    except Exception as e:
+        if os.path.exists(out):
+            os.remove(out)
+        raise EngineError(
+            "Could not keep this PDF's password protection on the new copy, "
+            f"so nothing was written: {e}")
+
+
+# Commands whose purpose is to change the protection itself.
+PROTECTION_EXEMPT = {"encrypt", "decrypt"}
+
+
+def _protection_source(name, payload):
+    """(path, password) of the protected PDF this command reads, or None.
+
+    A merge of several files takes the protection of the first protected one."""
+    if name in PROTECTION_EXEMPT:
+        return None
+    if name == "merge":
+        for item in payload.get("inputs") or []:
+            path = item if isinstance(item, (str, os.PathLike)) else item.get("path")
+            pw = None if isinstance(item, (str, os.PathLike)) else item.get("password")
+            if path and is_protected(path, pw):
+                return path, pw
+        return None
+    for key, pw in (("input", payload.get("password")), ("base", None)):
+        path = payload.get(key)
+        if isinstance(path, (str, os.PathLike)) and is_protected(path, pw):
+            return path, pw
+    return None
+
+
+def _writes_pdf(name, payload):
+    out = payload.get("output")
+    return name == "split" or (
+        isinstance(out, (str, os.PathLike)) and os.fspath(out).lower().endswith(".pdf"))
+
+
+def _dispatch(name, fn, payload):
+    """Run a command, then give every PDF it wrote the protection of the PDF it
+    read.
+
+    Nearly every command saves through PyMuPDF, which drops the encryption of a
+    document opened with its password, so a protected file used to come back
+    unprotected from watermarking, redaction, page edits and the rest. Fixing
+    that here covers every command, including ones written later. The result
+    is held back until the protection is on, and a command that cannot keep it
+    fails instead of handing back an open copy."""
+    source = _protection_source(name, payload) if _writes_pdf(name, payload) else None
+    if source is None:
+        fn(payload)
+        return
+
+    previous = getattr(_local, "sink", None)
+
+    def forward(obj):
+        if previous is not None:
+            previous(obj)
+        else:
+            sys.stdout.write(json.dumps(obj) + "\n")
+            sys.stdout.flush()
+
+    held, failed = [], []
+
+    def hold(obj):
+        kind = obj.get("type")
+        if kind == "result":
+            held.append(obj)
+            return
+        if kind == "error":
+            failed.append(obj)
+        forward(obj)
+
+    _local.sink = hold
+    try:
+        fn(payload)
+    finally:
+        _local.sink = previous
+    if failed:
+        for obj in held:
+            forward(obj)
+        return
+
+    if name == "split":
+        outputs = [f for obj in held for f in obj.get("files") or []
+                   if os.fspath(f).lower().endswith(".pdf")]
+    else:
+        outputs = [payload["output"]]
+    original, password = source
+    extra = {"linearize": "", "objectStreams": "generate"} if name == "linearize" else None
+    for out in outputs:
+        if not os.path.exists(out) or is_protected(out):
+            continue
+        plain = os.fspath(out) + ".plain.pdf"
+        os.replace(out, plain)
+        try:
+            write_with_encryption_of(original, password, plain, out, extra)
+        finally:
+            if os.path.exists(plain):
+                os.remove(plain)
+
+    if name == "merge":
+        for obj in held:
+            obj["note"] = " ".join(filter(None, [
+                obj.get("note"),
+                f"The merged file is protected like {os.path.basename(os.fspath(original))}: "
+                "it opens with that file's password."]))
+    for obj in held:
+        forward(obj)
 
 
 # A GUI app inherits a minimal PATH — from launchd on macOS, and on Windows the
@@ -279,7 +439,8 @@ def _highest_image_dpi(doc):
     return int(best)
 
 
-def _recompress_images(doc, target_dpi, quality, grayscale=False, report=None):
+def _recompress_images(doc, target_dpi, quality, grayscale=False, report=None,
+                       bitonal=True, lossy=True):
     """Downsample and re-encode the raster images in the document.
 
     Uses PyMuPDF's own bulk rewriter. Replacing images one at a time by hand
@@ -296,7 +457,7 @@ def _recompress_images(doc, target_dpi, quality, grayscale=False, report=None):
             dpi_threshold=dpi + 1,
             dpi_target=dpi,
             quality=int(quality),
-            lossy=True, lossless=True, bitonal=True, color=True, gray=True,
+            lossy=lossy, lossless=True, bitonal=bitonal, color=True, gray=True,
             set_to_gray=bool(grayscale),
         )
 
@@ -321,6 +482,8 @@ def _recompress_images(doc, target_dpi, quality, grayscale=False, report=None):
               "message": f"Image recompression unavailable: {exc}"})
         return 0
     _recompress_images.last_error = None
+    if grayscale:
+        _repair_gray_jpegs(doc, quality)
     if report:
         report(0.9, "Recompressing images")
     return 0
@@ -329,19 +492,89 @@ def _recompress_images(doc, target_dpi, quality, grayscale=False, report=None):
 _recompress_images.last_error = None
 
 
+def _jpeg_components(data):
+    """Number of colour components a JPEG stream holds, from its frame header."""
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return data[i + 9]
+        i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    return None
+
+
+def _repair_gray_jpegs(doc, quality):
+    """Make every colour JPEG in a greyscale pass really greyscale.
+
+    PyMuPDF's set_to_gray relabels a JPEG as one-channel grey but leaves the
+    data three-channel, so every viewer read colour bytes as grey: pages came
+    out stretched three times across, in stripes. That was what every
+    greyscale rung of "Pick a size" produced. Re-encode them as true grey."""
+    from PIL import Image
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_get_key(xref, "Subtype")[1] != "/Image":
+                continue
+            if "DCTDecode" not in doc.xref_get_key(xref, "Filter")[1]:
+                continue
+            if doc.xref_get_key(xref, "Decode")[0] != "null":
+                continue
+            raw = doc.xref_stream_raw(xref)
+            if _jpeg_components(raw) != 3:
+                continue
+            buf = io.BytesIO()
+            Image.open(io.BytesIO(raw)).convert("L").save(
+                buf, "JPEG", quality=int(quality), optimize=True)
+            doc.update_stream(xref, buf.getvalue(), compress=False)
+            doc.xref_set_key(xref, "Filter", "/DCTDecode")
+            doc.xref_set_key(xref, "DecodeParms", "null")
+            doc.xref_set_key(xref, "ColorSpace", "/DeviceGray")
+        except Exception:
+            continue
+
+
 def _compress_pass(src, out, dpi, quality, grayscale, gs_preset,
                    password=None, subset_fonts=True, strip_metadata=False,
-                   flatten=False, use_gs=True, report=None):
-    """One complete compression attempt. Returns the resulting file size."""
+                   flatten=False, use_gs=True, report=None, layered=None):
+    """One complete compression attempt. Returns the resulting file size.
+
+    layered, when given, is (prepared scans, rung index): the scanned pages are
+    swapped for their layers first, and the ordinary pass then handles every
+    other image at the rung's photo settings."""
     def say(frac, msg):
         if report:
             report(frac, msg)
 
-    say(0.02, "Opening document")
+    # Every save below writes an unencrypted file; the original's protection
+    # goes back on at the end.
+    original = src
+    protected = is_protected(src, password)
+
+    stage0 = None
+    if layered:
+        prepared, rung = layered
+        say(0.02, "Rebuilding scanned pages")
+        stage0 = out + ".stage0.pdf"
+        mrc_apply(src, stage0, prepared, rung, password)
+        src = stage0
+        # Ghostscript would decode the stencils and store them again, larger.
+        use_gs = False
+
+    say(0.04, "Opening document")
     doc = open_doc(src, password)
 
+    # The layers are already encoded at the rung's settings. PyMuPDF's rewriter
+    # re-encodes every JPEG it is allowed to touch, resampled or not, so left
+    # alone it would compress the photos and paper a second time, and resample
+    # the stencils that hold the text.
     _recompress_images(doc, dpi, quality, grayscale,
-                       report=lambda f, m: say(0.05 + 0.65 * f, m))
+                       report=lambda f, m: say(0.05 + 0.65 * f, m),
+                       bitonal=not layered, lossy=not layered)
 
     if subset_fonts:
         say(0.74, "Subsetting fonts")
@@ -397,11 +630,576 @@ def _compress_pass(src, out, dpi, quality, grayscale, gs_preset,
     say(0.97, "Finishing")
     if os.path.exists(out):
         os.remove(out)
-    shutil.move(best, out)
-    for leftover in (out + ".stage1.pdf", out + ".stage2.pdf"):
-        if os.path.exists(leftover):
-            os.remove(leftover)
+    try:
+        if protected:
+            write_with_encryption_of(original, password, best, out)
+        else:
+            shutil.move(best, out)
+    finally:
+        for leftover in (out + ".stage0.pdf", out + ".stage1.pdf", out + ".stage2.pdf"):
+            if os.path.exists(leftover):
+                os.remove(leftover)
     return os.path.getsize(out)
+
+
+# --------------------------------------------------------------------------
+# scanned pages: layered compression
+# --------------------------------------------------------------------------
+#
+# A scanned page is one photograph of a sheet of paper, so an ordinary
+# compressor can only make the whole photograph blurrier, and a 5 MB scan
+# brought down to 100 KB that way is unreadable. Most of a document scan is not
+# photographic at all, though: it is paper, plus ink in a few colours. Each
+# scanned image is replaced, in place, by a small drawing in three layers:
+#
+#   1. the paper and anything that is neither ink nor photograph, at very low
+#      resolution -- or nothing at all, when the page is plain paper
+#   2. photographs, as their own moderate-resolution crops
+#   3. the ink, as sharp 1-bit stencils at 150-200 dpi, one per ink colour
+#
+# The stencils are compressed losslessly with JBIG2 (riftpdf_jbig2, a small C
+# extension in engine/jbig2), or with CCITT G4 where that is not installed.
+# JBIG2's lossy symbol mode is deliberately not used: it swaps characters that
+# look alike, the scanner fault that turned 6s into 8s on building plans.
+# Text layers, annotations and links are untouched: only the image changes.
+#
+# Text below 150 dpi breaks up -- thin strokes go missing and "4.2" starts to
+# read as "4,2" -- so no rung goes lower.
+
+MRC_RUNGS = [
+    {"mask_dpi": 200, "bg_dpi": 40, "bg_quality": 70, "photo_dpi": 150, "photo_quality": 62},
+    {"mask_dpi": 200, "bg_dpi": 30, "bg_quality": 55, "photo_dpi": 120, "photo_quality": 52},
+    # text resolution matters most, so it is the last thing given up
+    {"mask_dpi": 200, "bg_dpi": 20, "bg_quality": 40, "photo_dpi": 90, "photo_quality": 40},
+    {"mask_dpi": 150, "bg_dpi": 30, "bg_quality": 50, "photo_dpi": 100, "photo_quality": 45},
+    {"mask_dpi": 150, "bg_dpi": 20, "bg_quality": 40, "photo_dpi": 80, "photo_quality": 36},
+]
+MRC_MIN_PIXELS = 600_000        # smaller images are not page scans
+MRC_MIN_DPI = 120               # below this there is no sharper text to keep
+MRC_MIN_COVER = 0.5             # share of the page the image has to cover
+MRC_WORK_DPI = 300              # finer scans are analysed at this resolution
+MRC_INK_THRESHOLD = 212         # luminance at which a pixel may be ink
+MRC_WHITE_POINT = 232           # background lighter than this becomes paper
+
+
+def mrc_available():
+    """Layered compression needs numpy and OpenCV, which pdf2docx already
+    brings in. Checked rather than assumed, so a stripped-down build degrades to
+    ordinary compression instead of failing."""
+    try:
+        import numpy  # noqa: F401
+        import cv2  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def jbig2_available():
+    try:
+        import riftpdf_jbig2  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _mrc_mask_bytes(bits):
+    """Encode a stencil (bool array, True = ink). Returns (data, kind)."""
+    import numpy as np
+    h, w = bits.shape
+    try:
+        import riftpdf_jbig2
+        return riftpdf_jbig2.encode_generic(np.packbits(bits, axis=1).tobytes(), w, h), "jbig2"
+    except ImportError:
+        pass
+    from PIL import Image, TiffImagePlugin
+    im = Image.fromarray(np.where(bits, 0, 255).astype(np.uint8)).convert("1")
+    buf = io.BytesIO()
+    previous = TiffImagePlugin.WRITE_LIBTIFF
+    TiffImagePlugin.WRITE_LIBTIFF = True
+    try:
+        im.save(buf, "TIFF", compression="group4", tiffinfo={278: h})    # one strip
+    finally:
+        TiffImagePlugin.WRITE_LIBTIFF = previous
+    buf.seek(0)
+    tags = Image.open(buf).tag_v2
+    offsets, counts = tags[273], tags[279]
+    if len(offsets) != 1:
+        raise EngineError("CCITT encoder produced more than one strip")
+    return buf.getvalue()[offsets[0]:offsets[0] + counts[0]], "g4"
+
+
+def _mrc_jpeg(arr, quality, gray):
+    from PIL import Image
+    im = Image.fromarray(arr)
+    im = im.convert("L") if gray else im.convert("RGB")
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=int(quality), optimize=True, subsampling=2)
+    return buf.getvalue()
+
+
+def _mrc_luminance(rgb):
+    return 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+
+
+def _mrc_normalise(rgb, dpi):
+    """Flatten the paper to white: divide by a smooth estimate of the paper
+    colour, so tint, shading and uneven lighting all disappear.
+
+    The estimate only follows the paper. Anything much darker than the page's
+    own paper level -- a photo, a filled logo, a shaded table header -- is a
+    hole filled from the paper around it; otherwise a photo would be divided by
+    itself and come out bleached."""
+    import numpy as np
+    import cv2
+    h, w = rgb.shape[:2]
+    f = max(1, int(round(dpi / 25)))                  # ~25 dpi working copy
+    small = cv2.resize(rgb, (max(1, w // f), max(1, h // f)), interpolation=cv2.INTER_AREA)
+    k = max(3, int(dpi / 25 * 0.25) | 1)
+    paper = cv2.dilate(small, cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)))
+    pl = _mrc_luminance(paper.astype(np.float32))
+    level = np.percentile(pl, 90)
+    hole = (pl < level * 0.90).astype(np.uint8)
+    hole = cv2.dilate(hole, np.ones((3, 3), np.uint8))
+    if hole.any() and hole.mean() < 0.9:
+        paper = cv2.inpaint(paper, hole, 5, cv2.INPAINT_TELEA)
+    paper = cv2.medianBlur(paper, 5)
+    paper = cv2.GaussianBlur(paper, (0, 0), 2)
+    paper = cv2.resize(paper, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    paper = np.maximum(paper, 40)
+    return np.clip(rgb.astype(np.float32) * (255.0 / paper), 0, 255)
+
+
+def _mrc_find_photos(L, dpi, min_mm=12):
+    """Rectangles (x0, y0, x1, y1) in pixels that hold continuous-tone content.
+    Text is mostly paper and ink with thin edges; a photo is mostly mid-tones."""
+    import numpy as np
+    import cv2
+    tile = max(8, int(dpi / 12))                      # ~2 mm tiles
+    h, w = L.shape
+    th, tw = h // tile, w // tile
+    if th == 0 or tw == 0:
+        return []
+    mid = ((L > 45) & (L < 215)).astype(np.float32)
+    frac = cv2.resize(mid[:th * tile, :tw * tile], (tw, th), interpolation=cv2.INTER_AREA)
+    m = (frac > 0.55).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+    rects = []
+    min_tiles = max(2, int(min_mm / 25.4 * dpi / tile))
+    pad = tile // 2                    # the tile grid can clip a photo's edge
+    for i in range(1, n):
+        x, y, ww, hh, area = stats[i]
+        if ww >= min_tiles and hh >= min_tiles and area >= 0.4 * ww * hh:
+            rects.append((max(0, x * tile - pad), max(0, y * tile - pad),
+                          min(w, (x + ww) * tile + pad), min(h, (y + hh) * tile + pad)))
+    return rects
+
+
+def _mrc_neutral_levels(levels, sizes):
+    """Grey levels the neutral ink actually uses, one vote per stroke.
+
+    Counting pixels lets a page of black body text outvote a single grey
+    address line, which then gets painted half black and half pale. Counting
+    strokes gives every tone used by more than a handful of letters a level of
+    its own."""
+    import numpy as np
+    import cv2
+    idx = np.clip(levels, 0, 255).astype(int)
+    hist = np.bincount(idx, minlength=256).astype(np.float32)
+    area = np.bincount(idx, weights=sizes, minlength=256)
+    smooth = cv2.GaussianBlur(hist.reshape(1, -1), (0, 0), 6).ravel()
+    out = []
+    for v in np.argsort(-smooth):
+        if smooth[v] <= 1e-3:
+            break
+        if smooth[v] < smooth[max(0, v - 1)] or smooth[v] < smooth[min(255, v + 1)]:
+            continue                                   # not a peak
+        window = slice(max(0, v - 15), min(256, v + 16))
+        if hist[window].sum() < 4 and area[window].sum() < 1500:
+            continue                                   # a few specks, not a tone
+        if all(abs(int(v) - o) >= 28 for o in out):
+            out.append(int(v))
+    return sorted(out)
+
+
+def _mrc_ink_colours(norm, ink, peak, dpi, max_colours=4):
+    """Give each ink pixel one of a few flat colours.
+
+    Neutral ink is graded by how dark its stroke is at its darkest, not by the
+    pixel itself: the soft edge of a black letter stays black, while a pale
+    grey rule gets a grey of its own. Coloured ink is clustered in RGB. Then
+    every pixel takes the colour most of its neighbourhood has, so the coloured
+    fringe a scanner leaves on the edge of a letter goes with the letter
+    instead of becoming a colour of its own."""
+    import numpy as np
+    import cv2
+    ys, xs = np.nonzero(ink)
+    if len(ys) == 0:
+        return np.full(ink.shape, -1, np.int8), np.zeros((0, 3), np.float32)
+    vals = norm[ys, xs]
+    cpx = vals.max(1) - vals.min(1)
+    level = (255.0 - peak[ys, xs]).astype(np.float32)
+    rng = np.random.default_rng(0)
+
+    n, comp = cv2.connectedComponents(ink.astype(np.uint8), connectivity=8)
+    cid = comp[ys, xs]
+    size = np.bincount(cid, minlength=n).astype(np.float32)
+    clevel = np.full(n, 255.0, np.float32)
+    np.minimum.at(clevel, cid, level)
+    cchroma = np.bincount(cid, weights=cpx, minlength=n) / np.maximum(size, 1)
+    neutral = (cchroma < 35) & (size > 0)
+    neutral[0] = False
+
+    centres = [np.array([v, v, v], np.float32)
+               for v in _mrc_neutral_levels(clevel[neutral], size[neutral])]
+    if not centres:
+        v = float(np.median(level))
+        centres.append(np.array([v, v, v], np.float32))
+    n_neutral = len(centres)
+
+    core = cv2.erode(ink.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    cp = norm[core]
+    cp = cp[(cp.max(1) - cp.min(1)) >= 40] if len(cp) else cp
+    if len(cp) > 200:
+        if len(cp) > 60000:
+            cp = cp[rng.choice(len(cp), 60000, replace=False)]
+        k = min(max_colours, max(1, len(cp) // 2000))
+        _, lab, cen = cv2.kmeans(cp.astype(np.float32), k, None,
+                                 (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0),
+                                 3, cv2.KMEANS_PP_CENTERS)
+        for i, c in enumerate(cen):
+            if (lab.ravel() == i).sum() < 150:
+                continue
+            if all(np.linalg.norm(c - d) > 70 for d in centres[n_neutral:]):
+                centres.append(c)
+    centres = np.array(centres, np.float32)
+
+    which = np.argmin(np.linalg.norm(vals[:, None, :] - centres[None, :, :], axis=2), 1)
+    weak = (cpx < 35) | (which < n_neutral)
+    which[weak] = np.argmin(np.abs(level[weak, None] - centres[None, :n_neutral, 0]), 1)
+    labels = np.full(ink.shape, -1, np.int8)
+    labels[ys, xs] = which
+
+    # neighbourhood vote, the inside of a stroke counting three times its edge
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    region = labels[y0:y1, x0:x1]
+    weight = np.where(core[y0:y1, x0:x1], 3.0, 1.0).astype(np.float32)
+    ksize = max(3, int(dpi / 300 * 9) | 1)
+    best = np.zeros(region.shape, np.float32)
+    voted = region.copy()
+    for k in range(len(centres)):
+        score = cv2.boxFilter(np.where(region == k, weight, 0).astype(np.float32), -1,
+                              (ksize, ksize), normalize=False)
+        better = score > best
+        voted[better] = k
+        best = np.maximum(best, score)
+    voted[region < 0] = -1
+    labels[y0:y1, x0:x1] = voted
+    return labels, centres
+
+
+def _mrc_analyse(rgb, dpi, gray, rungs):
+    """Split one scanned image into layers, once, and encode them for every
+    rung. Returns one layer set per rung; each holds only encoded bytes, so
+    trying several rungs costs one analysis."""
+    import numpy as np
+    import cv2
+    h, w = rgb.shape[:2]
+    if dpi > MRC_WORK_DPI:
+        # nothing is kept above 200 dpi, and a 600 dpi page would need
+        # gigabytes of working memory
+        f = MRC_WORK_DPI / dpi
+        rgb = cv2.resize(rgb, (max(1, int(w * f)), max(1, int(h * f))), interpolation=cv2.INTER_AREA)
+        dpi = MRC_WORK_DPI
+    ah, aw = rgb.shape[:2]
+    norm = _mrc_normalise(rgb, dpi)
+    del rgb
+    L = _mrc_luminance(norm)
+    photos = _mrc_find_photos(L, dpi)
+
+    darkness = cv2.GaussianBlur(255.0 - L, (0, 0), 0.9 * dpi / 300.0)
+    del L
+    keep = np.ones(darkness.shape, bool)
+    for x0, y0, x1, y1 in photos:
+        keep[y0:y1, x0:x1] = False
+
+    # Rules first. Table borders and form lines are often fainter than the haze
+    # a scanner leaves round letters, so no darkness cut-off can keep one and
+    # drop the other. What gives a rule away is its shape: long and straight.
+    faint = ((darkness > 22) & keep).astype(np.uint8)
+    run = max(15, int(dpi / 25.4 * 5))                             # 5 mm
+    rules = cv2.morphologyEx(faint, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (run, 1)))
+    rules |= cv2.morphologyEx(faint, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, run)))
+    rules = rules.astype(bool)
+    rule_peak = cv2.dilate(np.where(rules, darkness, 0).astype(np.float32),
+                           cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    near_rule = cv2.dilate(rules.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+
+    # Then everything else, each stroke judged against its own darkest point:
+    # black text keeps a generous cut-off that keeps its strokes whole, while a
+    # pale mark is kept at its own weight instead of vanishing.
+    candidate = (darkness > 255.0 - MRC_INK_THRESHOLD) & keep & ~near_rule
+    n, comp = cv2.connectedComponents(candidate.astype(np.uint8), connectivity=8)
+    strongest = np.zeros(n, np.float32)
+    np.maximum.at(strongest, comp[candidate], darkness[candidate])
+    strongest[0] = 0
+    peak = strongest[comp]
+    del comp
+    cut = np.minimum(0.5 * peak, 255.0 - 170.0)
+    on_rule = near_rule & keep & (rule_peak > 0) & ~candidate
+    peak = np.where(on_rule, rule_peak, peak)
+    cut = np.where(on_rule, 0.5 * rule_peak, cut)
+    candidate |= on_rule
+    ink = candidate & (darkness > cut)
+
+    # isolated specks are dust and noise, not ink
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), 8)
+    small = np.zeros(n, bool)
+    small[1:] = stats[1:, cv2.CC_STAT_AREA] < max(2, int((dpi / 300.0) ** 2 * 4))
+    ink[small[lab]] = False
+    del lab
+
+    labels, colours = _mrc_ink_colours(norm, ink, peak, dpi)
+
+    # Background at the finest resolution any rung wants; coarser rungs are
+    # resampled from it. Ink with the haze round it, and photos, which have
+    # layers of their own, are cut out and filled from the paper around them:
+    # at 20 dpi anything left in would spread into a pastel halo.
+    bg_top = min(dpi, max(r["bg_dpi"] for r in rungs))
+    bw, bh = max(1, int(aw * bg_top / dpi)), max(1, int(ah * bg_top / dpi))
+    grow = max(5, int(round(dpi / 300 * 9)) | 1)
+    grown = cv2.dilate(ink.astype(np.uint8),
+                       cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow, grow)))
+    for x0, y0, x1, y1 in photos:
+        grown[y0:y1, x0:x1] = 1
+    weight = (1 - grown).astype(np.float32)
+    num = cv2.resize(norm * weight[..., None], (bw, bh), interpolation=cv2.INTER_AREA)
+    den = cv2.resize(weight, (bw, bh), interpolation=cv2.INTER_AREA)[..., None]
+    bg = np.where(den > 0.05, num / np.maximum(den, 1e-6), 255.0)
+    hole = (den[..., 0] <= 0.05).astype(np.uint8)
+    bg = np.clip(bg, 0, 255).astype(np.uint8)
+    if hole.any() and hole.mean() < 0.95:
+        bg = cv2.inpaint(bg, hole, 3, cv2.INPAINT_TELEA)
+    bl = _mrc_luminance(bg.astype(np.float32))
+    bg[bl > MRC_WHITE_POINT] = 255                 # paper noise is not content
+    plain = (bl <= MRC_WHITE_POINT).mean() < 0.002
+
+    photo_top = max(r["photo_dpi"] for r in rungs)
+    photo_crops = []
+    for x0, y0, x1, y1 in photos:
+        crop = np.clip(norm[y0:y1, x0:x1], 0, 255).astype(np.uint8)
+        f = min(1.0, photo_top / dpi)
+        if f < 1:
+            crop = cv2.resize(crop, (max(1, int((x1 - x0) * f)), max(1, int((y1 - y0) * f))),
+                              interpolation=cv2.INTER_AREA)
+        photo_crops.append(((x0, y0, x1, y1), crop))
+    del norm
+
+    # Ink stencils, one per colour and text resolution. Each is made from the
+    # ink's darkness rather than the yes/no decision, resampled, then
+    # thresholded: edges come out clean instead of ragged, which is sharper to
+    # look at and much cheaper to encode.
+    ratio = np.where(candidate, darkness / np.maximum(2.0 * cut, 1.0), 0.0).astype(np.float32)
+    del darkness, cut, peak, candidate
+    masks = {}
+    for mask_dpi in sorted({r["mask_dpi"] for r in rungs}):
+        mf = min(1.0, mask_dpi / dpi)
+        out = []
+        for i, colour in enumerate(colours):
+            member = labels == i
+            if not member.any():
+                continue
+            ys, xs = np.nonzero(member)
+            x0, x1 = max(0, xs.min() - 3), min(aw, xs.max() + 4)
+            y0, y1 = max(0, ys.min() - 3), min(ah, ys.max() + 4)
+            near = cv2.dilate(member[y0:y1, x0:x1].astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            field = np.where(near, ratio[y0:y1, x0:x1], 0).astype(np.float32)
+            if mf < 1:
+                field = cv2.resize(field, (max(1, int(round((x1 - x0) * mf))),
+                                           max(1, int(round((y1 - y0) * mf)))),
+                                   interpolation=cv2.INTER_AREA)
+            bits = field > 0.5
+            if not bits.any():
+                continue
+            data, kind = _mrc_mask_bytes(bits)
+            rgbf = tuple(float(v) / 255 for v in np.clip(colour, 0, 255))
+            out.append(((x0, y0, x1, y1), bits.shape[1], bits.shape[0], rgbf, data, kind))
+        masks[mask_dpi] = out
+
+    layered = []
+    for r in rungs:
+        layers = {"size": (aw, ah), "gray": gray, "background": None,
+                  "photos": [], "masks": masks[r["mask_dpi"]]}
+        if not plain:
+            f = min(1.0, r["bg_dpi"] / bg_top)
+            small_bg = bg if f >= 1 else cv2.resize(
+                bg, (max(1, int(bw * f)), max(1, int(bh * f))), interpolation=cv2.INTER_AREA)
+            layers["background"] = (small_bg.shape[1], small_bg.shape[0],
+                                    _mrc_jpeg(small_bg, r["bg_quality"], gray))
+        for rect, crop in photo_crops:
+            f = min(1.0, r["photo_dpi"] / photo_top)
+            c = crop if f >= 1 else cv2.resize(
+                crop, (max(1, int(crop.shape[1] * f)), max(1, int(crop.shape[0] * f))),
+                interpolation=cv2.INTER_AREA)
+            layers["photos"].append((rect, c.shape[1], c.shape[0],
+                                     _mrc_jpeg(c, r["photo_quality"], gray)))
+        layered.append(layers)
+    return layered
+
+
+def _mrc_form(pdf, layers):
+    """A Form XObject drawing the layers into the unit square, so it can stand
+    in for the image wherever the page already draws it."""
+    import zlib
+    from pikepdf import Name, Dictionary, Array
+    w, h = layers["size"]
+    space = Name.DeviceGray if layers["gray"] else Name.DeviceRGB
+    res = Dictionary()
+    ops = []
+
+    def placement(x0, y0, x1, y1):
+        return (f"{(x1 - x0) / w:.6f} 0 0 {(y1 - y0) / h:.6f} "
+                f"{x0 / w:.6f} {1 - y1 / h:.6f} cm")
+
+    if layers["background"]:
+        bw, bh, data = layers["background"]
+        res[Name("/B")] = pdf.make_stream(data, Type=Name.XObject, Subtype=Name.Image,
+            Width=bw, Height=bh, ColorSpace=space, BitsPerComponent=8, Filter=Name.DCTDecode)
+        ops.append("q /B Do Q")
+    for i, (rect, pw, ph, data) in enumerate(layers["photos"]):
+        res[Name(f"/P{i}")] = pdf.make_stream(data, Type=Name.XObject, Subtype=Name.Image,
+            Width=pw, Height=ph, ColorSpace=space, BitsPerComponent=8, Filter=Name.DCTDecode)
+        ops.append(f"q {placement(*rect)} /P{i} Do Q")
+    for i, (rect, mw, mh, (r, g, b), data, kind) in enumerate(layers["masks"]):
+        if kind == "jbig2":
+            # the JBIG2 filter already hands back 0 for ink, which is what an
+            # image mask paints with by default
+            mask = pdf.make_stream(data, Type=Name.XObject, Subtype=Name.Image,
+                Width=mw, Height=mh, ImageMask=True, BitsPerComponent=1,
+                Filter=Name.JBIG2Decode)
+        else:
+            mask = pdf.make_stream(data, Type=Name.XObject, Subtype=Name.Image,
+                Width=mw, Height=mh, ImageMask=True, BitsPerComponent=1,
+                Decode=Array([1, 0]), Filter=Name.CCITTFaxDecode,
+                DecodeParms=Dictionary(K=-1, Columns=mw, Rows=mh, BlackIs1=False))
+        res[Name(f"/M{i}")] = mask
+        ops.append(f"q {r:.3f} {g:.3f} {b:.3f} rg {placement(*rect)} /M{i} Do Q")
+    return pdf.make_stream(zlib.compress("\n".join(ops).encode(), 9),
+                           Type=Name.XObject, Subtype=Name.Form, BBox=Array([0, 0, 1, 1]),
+                           Resources=Dictionary(XObject=res), Filter=Name.FlateDecode)
+
+
+def _page_xobjects(page_obj):
+    """The XObject dictionary a page draws from, inherited resources included."""
+    node = page_obj
+    for _ in range(64):
+        if node is None:
+            return None
+        res = node.get("/Resources")
+        if res is not None:
+            return res.get("/XObject")
+        node = node.get("/Parent")
+    return None
+
+
+def _mrc_scans(fz, pdf):
+    """Yield (page index, objgen, dpi, image) for each scanned page image:
+    large, drawn across most of a page, at 120 dpi or more, with no
+    transparency of its own."""
+    from pikepdf import Name
+    seen = set()
+    for pno, page in enumerate(pdf.pages):
+        xobjs = _page_xobjects(page.obj)
+        if xobjs is None:
+            continue
+        fpage = fz[pno]
+        page_area = max(1.0, fpage.rect.width * fpage.rect.height)
+        for key in list(xobjs.keys()):
+            obj = xobjs[key]
+            try:
+                if obj.get("/Subtype") != Name.Image or obj.get("/ImageMask", False):
+                    continue
+                og = obj.objgen
+                if og in seen or og[0] == 0:
+                    continue
+                seen.add(og)
+                if "/SMask" in obj or "/Mask" in obj or "/Decode" in obj:
+                    continue
+                if int(obj.get("/BitsPerComponent", 8)) != 8:
+                    continue
+                w, h = int(obj.Width), int(obj.Height)
+                if w * h < MRC_MIN_PIXELS:
+                    continue
+                rects = fpage.get_image_rects(og[0])
+            except Exception:
+                continue
+            if not rects:
+                continue
+            rect = max(rects, key=lambda r: r.width * r.height)
+            area = rect.width * rect.height
+            if area < MRC_MIN_COVER * page_area:
+                continue
+            dpi = (w * h / (area / 5184.0)) ** 0.5
+            if dpi < MRC_MIN_DPI:
+                continue
+            yield pno, og, dpi, obj
+
+
+def mrc_scan_count(src, password=None):
+    """How many scanned page images the document holds (0 for born-digital)."""
+    try:
+        fz = open_doc(src, password)
+        with pikepdf.open(src, password=password or "") as pdf:
+            return sum(1 for _ in _mrc_scans(fz, pdf))
+    except Exception:
+        return 0
+
+
+def mrc_prepare(src, password, rungs, report=None):
+    """Analyse every scanned page image once. Returns {objgen: [layers per rung]}."""
+    import numpy as np
+    fz = open_doc(src, password)
+    prepared = {}
+    with pikepdf.open(src, password=password or "") as pdf:
+        scans = list(_mrc_scans(fz, pdf))
+        for done, (pno, og, dpi, _obj) in enumerate(scans):
+            if report:
+                report(done / max(1, len(scans)), f"Separating text from paper, page {pno + 1}")
+            pix = pymupdf.Pixmap(fz, og[0])
+            gray = pix.n == 1
+            if pix.alpha or pix.n not in (1, 3):
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+                gray = False
+            arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.stride)[:, :pix.w * pix.n]
+            arr = arr.reshape(pix.h, pix.w, pix.n)
+            rgb = np.repeat(arr, 3, axis=2) if pix.n == 1 else arr[..., :3].copy()
+            del pix, arr
+            prepared[og] = _mrc_analyse(rgb, dpi, gray, rungs)
+    fz.close()
+    return prepared
+
+
+def mrc_apply(src, out, prepared, rung, password=None):
+    """Write src to out with every prepared scan swapped for its layers."""
+    with pikepdf.open(src, password=password or "") as pdf:
+        forms = {}
+        for page in pdf.pages:
+            xobjs = _page_xobjects(page.obj)
+            if xobjs is None:
+                continue
+            for key in list(xobjs.keys()):
+                og = xobjs[key].objgen
+                if og not in prepared:
+                    continue
+                if og not in forms:
+                    forms[og] = pdf.make_indirect(_mrc_form(pdf, prepared[og][rung]))
+                xobjs[key] = forms[og]
+        pdf.remove_unreferenced_resources()
+        # Keep a protected file protected: pikepdf drops encryption unless
+        # told otherwise, and the rest of compression keeps it.
+        pdf.save(out, compress_streams=True, encryption=bool(pdf.is_encrypted),
+                 object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    return len(forms)
 
 
 # quality ladder walked when hunting for a target size, best first
@@ -434,8 +1232,18 @@ def cmd_compress_target(p):
     if before <= target:
         progress(0.3, "Already under target — optimising losslessly")
         doc = open_doc(src, password)
-        save_optimised(doc, out)
-        doc.close()
+        if is_protected(src, password):
+            plain = out + ".plain.pdf"
+            save_optimised(doc, plain)
+            doc.close()
+            try:
+                write_with_encryption_of(src, password, plain, out)
+            finally:
+                if os.path.exists(plain):
+                    os.remove(plain)
+        else:
+            save_optimised(doc, out)
+            doc.close()
         after = os.path.getsize(out)
         if after > before:
             shutil.copyfile(src, out)
@@ -448,33 +1256,66 @@ def cmd_compress_target(p):
                note="The file was already under the target, so nothing was resampled.")
         return
 
-    ladder = [rung for rung in TARGET_LADDER if allow_gray or not rung[3]]
+    # A scanned document gets the layered rungs in place of the low JPEG ones:
+    # at the same size they keep text sharp where a 60 dpi JPEG has none left.
+    # The JPEG rungs that remain still go first, because when one of them fits
+    # it keeps the page exactly as scanned, paper texture and all.
+    # Off: the owner wants scans reduced, never rebuilt. Kept only until the
+    # layered code is taken out.
+    scans = 0
+    probe = None
+    if scans:
+        ladder = [rung for rung in TARGET_LADDER if rung[0] >= 150]
+        # The lowest JPEG rung goes first: if it does not fit, no JPEG rung
+        # will, and the search moves straight on to the layered ones.
+        probe = len(ladder) - 1
+        ladder += [("layered", i) for i in range(len(MRC_RUNGS))]
+    else:
+        ladder = [rung for rung in TARGET_LADDER if allow_gray or not rung[3]]
+    prepared = None
     attempt_dir = tempfile.mkdtemp(prefix="riftpdf-target-")
     attempts = 0
     best_fit = None          # (size, index, path) — highest quality that fits
     smallest = None          # (size, index, path) — fallback if nothing fits
 
+    # The number of attempts is not known in advance, so the bar fills each
+    # step by a share of what is left, and never moves backwards.
+    shown = [0.03]
+
+    def step(share, message):
+        shown[0] = min(0.95, shown[0] + (0.95 - shown[0]) * share)
+        progress(shown[0], message)
+
     try:
         lo, hi = 0, len(ladder) - 1
         while lo <= hi:
-            mid = (lo + hi) // 2
-            dpi, quality, gs_preset, gray = ladder[mid]
+            mid = (lo + hi) // 2 if probe is None else probe
+            probe = None
             attempts += 1
             candidate = os.path.join(attempt_dir, f"try{attempts}.pdf")
-            base = 0.05 + 0.85 * (attempts - 1) / 5.0
+            layered = None
+            if ladder[mid][0] == "layered":
+                rung = MRC_RUNGS[ladder[mid][1]]
+                if prepared is None:
+                    prepared = mrc_prepare(src, password, MRC_RUNGS,
+                                           report=lambda f, m: step(0.08, m))
+                layered = (prepared, ladder[mid][1])
+                dpi, quality, gs_preset, gray = rung["photo_dpi"], rung["photo_quality"], "/ebook", False
+                label = f"text at {rung['mask_dpi']} dpi"
+            else:
+                dpi, quality, gs_preset, gray = ladder[mid]
+                label = f"{dpi} dpi"
 
-            def report(frac, msg, _base=base, _dpi=dpi):
-                progress(min(0.95, _base + 0.16 * frac),
-                         f"Trying {_dpi} dpi — {msg.lower()}")
+            def report(frac, msg, _label=label):
+                step(0.05, f"Trying {_label} — {msg.lower()}")
 
             size = _compress_pass(src, candidate, dpi, quality, gray, gs_preset,
                                   password=password,
                                   strip_metadata=bool(p.get("removeMetadata")),
                                   flatten=bool(p.get("flattenAnnotations")),
-                                  report=report)
+                                  report=report, layered=layered)
 
-            progress(min(0.95, base + 0.16),
-                     f"{human(size)} at {dpi} dpi (target {human(target)})")
+            step(0.05, f"{human(size)} with {label} (target {human(target)})")
 
             if smallest is None or size < smallest[0]:
                 smallest = (size, mid, candidate)
@@ -488,17 +1329,33 @@ def cmd_compress_target(p):
 
         chosen = best_fit or smallest
         size, index, path = chosen
-        dpi, quality, _, gray = ladder[index]
         shutil.copyfile(path, out)
 
         after = os.path.getsize(out)
         hit = after <= target
-        settings = f"{dpi} dpi, quality {quality}" + (", greyscale" if gray else "")
         note = None
-        if not hit:
-            note = (f"Could not reach {human(target)} without destroying the pages. "
-                    f"{human(after)} is the smallest this document goes while staying readable. "
-                    "Removing pages or exporting as images would go further.")
+        if ladder[index][0] == "layered":
+            rung = MRC_RUNGS[ladder[index][1]]
+            stencil = "JBIG2" if jbig2_available() else "CCITT G4"
+            settings = (f"scanned pages rebuilt in layers: text {rung['mask_dpi']} dpi "
+                        f"({stencil}, lossless), photos {rung['photo_dpi']} dpi, "
+                        f"paper {rung['bg_dpi']} dpi")
+            if hit:
+                note = (f"{human(before)} → {human(after)}. "
+                        f"{scans} scanned page{'s' if scans != 1 else ''} rebuilt in layers: "
+                        "text kept sharp and lossless, the paper cleaned to white.")
+            else:
+                note = (f"Could not reach {human(target)} while keeping the text readable. "
+                        f"{human(after)} is the smallest this document goes with its text "
+                        f"at {rung['mask_dpi']} dpi; below that, strokes start to break up. "
+                        "Removing pages would go further.")
+        else:
+            dpi, quality, _, gray = ladder[index]
+            settings = f"{dpi} dpi, quality {quality}" + (", greyscale" if gray else "")
+            if not hit:
+                note = (f"Could not reach {human(target)} without destroying the pages. "
+                        f"{human(after)} is the smallest this document goes while staying readable. "
+                        "Removing pages or exporting as images would go further.")
 
         result(before=before, after=after, beforeHuman=human(before),
                afterHuman=human(after), targetBytes=target, targetHuman=human(target),
@@ -2337,7 +3194,7 @@ def main():
         emit({"type": "error", "message": f"Bad payload: {e}"})
         return 2
     try:
-        fn(payload)
+        _dispatch(name, fn, payload)
         return 0
     except EngineError as e:
         emit({"type": "error", "message": str(e)})

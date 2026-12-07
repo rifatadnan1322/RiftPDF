@@ -115,6 +115,50 @@ def main() -> int:
 
     healthy = result["hitTarget"] and ink > 500 and after < before * 0.6
 
+    # --- prove a scanned document shrinks without losing its text ------
+    # A 2.5 MB two-page colour scan has to come down to 70 KB with its ink
+    # where it was and its OCR text layer untouched. An ordinary JPEG pass can
+    # only reach that by blurring the page into mush, which is exactly what
+    # this is here to catch.
+    print("\n  Scanned document test")
+    line("layered compression", "yes" if caps.get("layered") else "NO (numpy/OpenCV missing)")
+    line("JBIG2 encoder", "yes" if caps.get("jbig2") else "no (CCITT G4 instead, a third larger)")
+    scan_ok = False
+    try:
+        import numpy as np
+        import cv2
+        sys.path.insert(0, str(ROOT / "tools"))
+        import scan_fixture
+        scanned = scan_fixture.make(work / "scanned.pdf", 2)
+        small = work / "scanned_small.pdf"
+        got = engine.run_command("compress_target", {
+            "input": str(scanned), "output": str(small), "targetBytes": 70_000})
+        a, b = pymupdf.open(str(scanned)), pymupdf.open(str(small))
+        worst = 1.0
+        same_text = a.page_count == b.page_count
+        for i in range(min(a.page_count, b.page_count)):
+            same_text = same_text and a[i].get_text() == b[i].get_text()
+            pa = a[i].get_pixmap(dpi=150, colorspace=pymupdf.csGRAY)
+            pb = b[i].get_pixmap(dpi=150, colorspace=pymupdf.csGRAY)
+            ia = np.frombuffer(pa.samples, np.uint8).reshape(pa.h, pa.w) < 100
+            ib = np.frombuffer(pb.samples, np.uint8).reshape(pb.h, pb.w) < 100
+            near = np.ones((3, 3), np.uint8)
+            kept = (ia & cv2.dilate(ib.astype(np.uint8), near).astype(bool)).sum() / max(1, ia.sum())
+            true = (ib & cv2.dilate(ia.astype(np.uint8), near).astype(bool)).sum() / max(1, ib.sum())
+            worst = min(worst, kept, true)
+        a.close()
+        b.close()
+        line("result", f"{scanned.stat().st_size:,} -> {small.stat().st_size:,} bytes")
+        line("reached 70,000", "yes" if got["hitTarget"] else "NO")
+        line("ink where it was", f"{worst:.1%}" + ("" if worst >= 0.93 else "  - TEXT DAMAGED"))
+        line("text layer intact", "yes" if same_text else "NO")
+        line("settings", got.get("settings", "?")[:60])
+        scan_ok = (got["hitTarget"] and worst >= 0.93 and same_text
+                   and "layers" in got.get("settings", ""))
+    except Exception as exc:
+        line("SCAN TEST FAILED", str(exc)[:80])
+    healthy = healthy and scan_ok
+
     # --- prove OCR actually works ---------------------------------------
     have_ocr = bool(caps.get("tesseract") or windows_ocr)
     ocr_healthy = True

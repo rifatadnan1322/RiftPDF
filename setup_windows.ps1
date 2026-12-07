@@ -51,6 +51,17 @@ Write-Host "Installing dependencies (PySide6 is large, this takes a few minutes)
 & $venv -m pip install --upgrade pip --quiet
 & $venv -m pip install -r qt\requirements.txt --quiet
 
+# RiftPDF's own JBIG2 encoder for scanned text. It needs a C compiler (the
+# free "Build Tools for Visual Studio"); without one, scans are stored with
+# CCITT G4 instead, which is also lossless, just about a third larger.
+Write-Host "Building the JBIG2 encoder..."
+$ErrorActionPreference = "Continue"
+& $venv -m pip install .\engine\jbig2 --quiet 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  No C compiler found, so scans will use CCITT G4. Everything still works." -ForegroundColor Yellow
+}
+$ErrorActionPreference = "Stop"
+
 Write-Host ""
 Write-Host "What this machine can do:" -ForegroundColor Green
 & $venv engine\riftpdf_engine.py --selftest

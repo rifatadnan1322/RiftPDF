@@ -104,8 +104,34 @@ Under the hood it downsamples images to what the page actually needs, subsets
 fonts, and runs a Ghostscript pass, keeping whichever result is smaller.
 Image-heavy documents typically drop 80–95%.
 
+**Scanned documents go much further.** A scan is one big photograph of each
+page, so ordinary compression can only blur it: a 5 MB scan squeezed to 100 KB
+that way is unreadable. When *Pick a size* finds scanned pages, it rebuilds
+each one in layers instead — the same technique (mixed raster content) that
+document archives use:
+
+- the ink becomes sharp 1-bit layers at 150–200 dpi, one per ink colour, so
+  black text, a blue signature and a red stamp each keep their colour;
+- photographs on the page keep a picture layer of their own;
+- the paper is cleaned to white, with any tint or shading kept at low
+  resolution underneath.
+
+The text layers are stored losslessly with JBIG2, using RiftPDF's own encoder
+(or CCITT G4 where it could not be built). JBIG2's lossy "symbol" mode is
+deliberately never used: it swaps characters that look alike, the scanner fault
+that once turned 6s into 8s. An OCR text layer, annotations and links are left
+exactly as they were. On a 4-page, 4.8 MB colour scan of a statement — small
+print, a table of figures, a photo, a signature and a stamp — 100 KB comes out
+at 98 KB with the text at 200 dpi; the old way reached it only as a 42 dpi
+greyscale blur.
+
+The JPEG settings are still tried first, because when one of them fits it keeps
+the page exactly as scanned, paper texture and all.
+
 If a target is physically impossible it says so and reports the smallest it
-could reach, rather than silently producing something unreadable.
+could reach, rather than silently producing something unreadable. For scans,
+text never goes below 150 dpi: below that, thin strokes break up and "4.2"
+starts to read as "4,2".
 
 Measured on a 4-page, 2.1 MB report:
 

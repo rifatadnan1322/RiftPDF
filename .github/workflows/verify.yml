@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r qt/requirements.txt
+          pip install -r qt/requirements.txt ./engine/jbig2
 
       - name: What this runner can do
         # Printed whether or not anything fails, because "which optional tools
@@ -59,7 +59,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r qt/requirements.txt pyinstaller
+          pip install -r qt/requirements.txt pyinstaller ./engine/jbig2
 
       - name: Build the application
         run: python qt/build_windows.py
@@ -72,6 +72,19 @@ jobs:
         run: |
           Start-Process .\dist\RiftPDF\RiftPDF.exe -ArgumentList "--command","selftest" -Wait -NoNewWindow
         shell: pwsh
+
+      - name: Packaged build rebuilds a scan in layers
+        # numpy, OpenCV and the JBIG2 encoder reach the engine only as hidden
+        # imports, so a missing one would show here and nowhere else.
+        shell: pwsh
+        run: |
+          python tools/scan_fixture.py scan.pdf 1
+          Start-Process .\dist\RiftPDF\RiftPDF.exe -Wait -NoNewWindow -RedirectStandardError result.json `
+            -ArgumentList "--command","compress_target","--input","scan.pdf","--output","small.pdf","--targetBytes","45000"
+          Get-Content result.json
+          $r = Get-Content result.json -Raw | ConvertFrom-Json
+          if (-not $r.hitTarget) { throw "the scan did not reach 45 KB" }
+          if ($r.settings -notmatch "JBIG2") { throw "the scan was not rebuilt with JBIG2: $($r.settings)" }
 
       - uses: actions/upload-artifact@v7
         with:

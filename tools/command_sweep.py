@@ -95,8 +95,21 @@ def build_fixtures(work: Path) -> dict:
     rtf.write_text("{" + backslash + "rtf1" + backslash + "ansi "
                    + "RiftPDF sweep." + backslash + "par}", encoding="utf-8")
 
-    return {"base": base, "pic": picture, "form": form,
-            "table": table, "scan": scan, "rtf": rtf}
+    # A realistic colour scan, for layered compression.
+    import scan_fixture
+    scanned = scan_fixture.make(work / "scanned.pdf", 1)
+
+    # Protected the way the encrypt command protects: an open password, a
+    # different owner password, and copying and editing refused.
+    locked = work / "locked.pdf"
+    lockdoc = pymupdf.open(str(base))
+    lockdoc.save(str(locked), encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                 user_pw=LOCK_USER, owner_pw=LOCK_OWNER,
+                 permissions=pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_ACCESSIBILITY)
+    lockdoc.close()
+
+    return {"base": base, "pic": picture, "form": form, "table": table,
+            "scan": scan, "rtf": rtf, "scanned": scanned, "locked": locked}
 
 
 def cases(fixtures: dict, work: Path) -> list:
@@ -123,6 +136,14 @@ def cases(fixtures: dict, work: Path) -> list:
         ("compress", {"input": base, "output": out("comp"), "preset": "balanced"}, None),
         ("compress_target", {"input": base, "output": out("ct"),
                              "targetBytes": 120_000}, None),
+        ("compress_target", {"input": str(fixtures["scanned"]), "output": out("ct_scan"),
+                             "targetBytes": SCAN_TARGET}, None),
+        ("compress", {"input": str(fixtures["locked"]), "output": out("comp_locked"),
+                      "password": LOCK_USER}, None),
+        ("compress_target", {"input": str(fixtures["locked"]), "output": out("ct_locked"),
+                             "password": LOCK_USER, "targetBytes": 1_000}, None),
+        ("compress", {"input": str(fixtures["scanned"]), "output": out("gray"),
+                      "preset": "extreme", "grayscale": True}, None),
         ("split", {"input": base, "outputDir": str(work / "split"),
                    "mode": "every", "every": 1}, None),
         ("merge", {"inputs": [base, base], "output": out("merged")}, None),
@@ -231,6 +252,114 @@ def check_redaction(work: Path) -> tuple[bool, str]:
     return True, "gone from page one, and from every page via redact_search"
 
 
+SCAN_TARGET = 45_000
+LOCK_USER, LOCK_OWNER = "pw123", "owner456"
+
+
+def check_protection_kept(work: Path, fixtures: dict, plan: list) -> tuple[bool, str]:
+    """A protected PDF must never come back unprotected.
+
+    PyMuPDF drops the encryption of a document opened with its password when
+    it saves, and Ghostscript never writes any, so compression, watermarking,
+    redaction, page edits and nearly every other command once handed back a
+    copy anyone could open. Every command that writes a PDF from the base
+    fixture runs again here on a protected copy of it, and so does merge. Each
+    output has to refuse no password, open with the user password and with the
+    owner password, and still refuse copying."""
+    import pikepdf
+    base, locked = str(fixtures["base"]), str(fixtures["locked"])
+    exempt = {"encrypt", "decrypt"}
+    outputs = [("compress", work / "out_comp_locked.pdf"),
+               ("compress_target", work / "out_ct_locked.pdf")]
+    rerun = work / "locked_runs"
+    rerun.mkdir(exist_ok=True)
+    runs = [(name, payload) for name, payload, _ in plan
+            if name not in exempt and payload.get("input") == base
+            and (name == "split" or str(payload.get("output", "")).endswith(".pdf"))]
+    runs.append(("merge", {"inputs": [{"path": locked, "password": LOCK_USER}, base]}))
+    for n, (name, payload) in enumerate(runs):
+        payload = dict(payload, input=locked, password=LOCK_USER)
+        if name == "split":
+            payload["outputDir"] = str(rerun / f"split{n}")
+        else:
+            payload["output"] = str(rerun / f"{name}{n}.pdf")
+        try:
+            got = engine.run_command(name, payload)
+        except Exception as exc:
+            return False, f"{name} failed on a protected file: {str(exc)[:80]}"
+        files = got.get("files") if name == "split" else [payload["output"]]
+        outputs += [(name, Path(path)) for path in files]
+
+    for name, path in outputs:
+        if not path.exists():
+            return False, f"{name} wrote nothing"
+        doc = pymupdf.open(str(path))
+        needs = doc.needs_pass
+        doc.close()
+        if not needs:
+            return False, f"{name} OUTPUT OPENS WITHOUT THE PASSWORD"
+        try:
+            with pikepdf.open(str(path), password=LOCK_USER) as pdf:
+                if len(pdf.pages) == 0:
+                    return False, f"{name} output has no pages"
+                if pdf.allow.extract or pdf.allow.modify_other:
+                    return False, f"{name} lost the copy and edit restrictions"
+            with pikepdf.open(str(path), password=LOCK_OWNER) as pdf:
+                if not pdf.owner_password_matched:
+                    return False, f"{name} no longer takes the owner password"
+        except pikepdf.PasswordError:
+            return False, f"{name} output does not open with the original passwords"
+    commands = sorted({name for name, _ in outputs})
+    return True, (f"{len(outputs)} outputs from {len(commands)} commands keep "
+                  "both passwords and the restrictions")
+
+def check_layered(work: Path, fixtures: dict, caps: dict) -> tuple[bool, str]:
+    """A 1.2 MB colour scan has to come in under the target as layers: ink as
+    lossless stencils -- JBIG2 wherever the encoder is installed -- with the
+    OCR text layer untouched. A JPEG squeezed that far would also be under the
+    target, so the size alone proves nothing."""
+    import pikepdf
+    path = work / "out_ct_scan.pdf"
+    size = path.stat().st_size
+    if size > SCAN_TARGET:
+        return False, f"{size:,} bytes, over the {SCAN_TARGET:,} target"
+    filters = []
+    with pikepdf.open(str(path)) as pdf:
+        for obj in pdf.objects:
+            if isinstance(obj, pikepdf.Stream) and obj.get("/ImageMask", False):
+                filters.append(str(obj.get("/Filter")))
+    if not filters:
+        return False, "no ink stencils: the scan was not rebuilt in layers"
+    if caps.get("jbig2") and "/JBIG2Decode" not in filters:
+        return False, f"JBIG2 is installed but stencils used {sorted(set(filters))}"
+    before, after = pymupdf.open(str(fixtures["scanned"])), pymupdf.open(str(path))
+    same = before[0].get_text() == after[0].get_text()
+    before.close()
+    after.close()
+    if not same:
+        return False, "the OCR text layer changed"
+    kind = "JBIG2" if "/JBIG2Decode" in filters else "G4"
+    return True, f"{size:,} bytes, {len(filters)} {kind} stencils, text layer intact"
+
+
+def check_greyscale(work: Path, fixtures: dict) -> tuple[bool, str]:
+    """Greyscale compression has to look like the page it came from.
+
+    PyMuPDF's set_to_gray once relabelled colour JPEGs as grey without
+    converting them, and every viewer drew the page stretched and striped.
+    Nothing raised, so only comparing the pixels catches it."""
+    import numpy as np
+
+    def pixels(path):
+        pix = pymupdf.open(str(path))[0].get_pixmap(dpi=40, colorspace=pymupdf.csGRAY)
+        return np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).astype(float)
+
+    a, b = pixels(fixtures["scanned"]), pixels(work / "out_gray.pdf")
+    h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+    likeness = float(np.corrcoef(a[:h, :w].ravel(), b[:h, :w].ravel())[0, 1])
+    return likeness > 0.6, f"likeness to the original {likeness:.2f}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="name the commands and stop")
@@ -270,6 +399,11 @@ def main() -> int:
         checks = []
         if "redact" in passed:
             checks.append(("redaction removes data",) + check_redaction(work))
+        if (work / "out_ct_scan.pdf").exists():
+            checks.append(("scans kept as layers",) + check_layered(work, fixtures, caps))
+        checks.append(("protection is kept",) + check_protection_kept(work, fixtures, plan))
+        if (work / "out_gray.pdf").exists():
+            checks.append(("greyscale is not garbled",) + check_greyscale(work, fixtures))
         for label, ok, detail in checks:
             print(f"  {label:<22} {'ok' if ok else 'FAILED'}  {detail}")
             if not ok:

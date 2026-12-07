@@ -8,4 +8,8 @@ pdf2docx==0.5.13
 python-docx==1.2.0
 Pillow==12.3.0
 openpyxl==3.1.5
+# Already brought in by pdf2docx; pinned because layered scan compression
+# uses them directly. The JBIG2 encoder is built from ./jbig2 by setup.sh.
+numpy==2.5.4
+opencv-python-headless==5.0.0.93
 winsdk==1.0.0b10; sys_platform == "win32"

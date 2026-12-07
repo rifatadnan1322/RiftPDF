@@ -13,6 +13,8 @@ if [ "$(uname -s)" != "Darwin" ]; then
   "$PY" -m venv .venv
   .venv/bin/python -m pip install --upgrade pip -q
   .venv/bin/python -m pip install -q -r requirements.txt
+  .venv/bin/python -m pip install -q ./jbig2 \
+    || echo "  (JBIG2 encoder not built -- scans will use CCITT G4, which is also lossless)"
   .venv/bin/python riftpdf_engine.py --selftest
   echo "✔ Engine ready."
   exit 0
@@ -41,7 +43,10 @@ PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/$
 echo "▸ Fetching Python ${PY_VERSION} (${PY_ARCH})…"
 DOWNLOAD="$(mktemp -d)"
 trap 'rm -rf "$DOWNLOAD"' EXIT
-curl --fail --location --silent --show-error -o "$DOWNLOAD/python.tar.gz" "$PY_URL"
+# A stalled connection otherwise waits forever, silently.
+curl --fail --location --silent --show-error --connect-timeout 30 \
+     --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 5 \
+     -o "$DOWNLOAD/python.tar.gz" "$PY_URL"
 ACTUAL="$(shasum -a 256 "$DOWNLOAD/python.tar.gz" | cut -d' ' -f1)"
 if [ "$ACTUAL" != "$PY_SHA" ]; then
   echo "Python download does not match its published checksum — refusing to use it."
@@ -55,6 +60,10 @@ tar -xzf "$DOWNLOAD/python.tar.gz"          # unpacks to ./python
 
 echo "▸ Installing PDF libraries (this takes a minute)…"
 python/bin/python3 -m pip install -q --no-warn-script-location -r requirements.txt
+# RiftPDF's own JBIG2 encoder for scanned text, a small C extension. Building
+# it needs the same Xcode command line tools the app itself does.
+echo "▸ Building the JBIG2 encoder…"
+python/bin/python3 -m pip install -q --no-warn-script-location ./jbig2
 echo "▸ Checking…"
 python/bin/python3 riftpdf_engine.py --selftest
 echo "✔ Engine ready. Now run ./build.sh"
