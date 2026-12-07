@@ -11,6 +11,7 @@ struct CompressSheet: View {
     @State private var targetValue: Double = 500
     @State private var targetUnit = "KB"
     @State private var allowGrayscale = true
+    @State private var allowDamage = false
     @State private var preset = "balanced"
     @State private var dpi: Double = 150
     @State private var quality: Double = 72
@@ -81,8 +82,23 @@ struct CompressSheet: View {
                         }
                     }
 
-                    Toggle("Allow greyscale if colour won't fit", isOn: $allowGrayscale)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("If it won't fit without losing quality")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $allowDamage) {
+                            Text("Stop at the smallest size that still looks like the original").tag(false)
+                            Text("Shrink further, even though the pages will blur").tag(true)
+                        }
+                        .pickerStyle(.radioGroup)
+                        .labelsHidden()
                         .font(.system(size: 12))
+                    }
+                    if allowDamage {
+                        Toggle("Allow greyscale if colour won't fit", isOn: $allowGrayscale)
+                            .font(.system(size: 12))
+                            .padding(.leading, 18)
+                    }
                     Toggle("Remove metadata while compressing", isOn: $stripMetadata)
                         .font(.system(size: 12))
                 }
@@ -138,6 +154,7 @@ struct CompressSheet: View {
             if mode == "target" {
                 app.compressToTarget(doc, targetBytes: targetBytes,
                                      allowGrayscale: allowGrayscale,
+                                     allowDamage: allowDamage,
                                      stripMetadata: stripMetadata, inPlace: inPlace)
             } else {
                 app.compress(doc, preset: preset, dpi: Int(dpi), quality: Int(quality),

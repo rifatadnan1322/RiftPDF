@@ -75,7 +75,9 @@ final class AppModel: ObservableObject {
         self.toast = toast
         let id = toast.id
         Task {
-            try? await Task.sleep(for: .seconds(toast.revealURL == nil ? 3.4 : 6.0))
+            // A toast that offers something to do stays long enough to do it.
+            let seconds = toast.action != nil ? 12.0 : (toast.revealURL == nil ? 3.4 : 6.0)
+            try? await Task.sleep(for: .seconds(seconds))
             if self.toast?.id == id { withAnimation(.easeOut(duration: 0.25)) { self.toast = nil } }
         }
     }

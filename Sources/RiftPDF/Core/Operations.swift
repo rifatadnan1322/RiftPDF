@@ -107,11 +107,16 @@ extension AppModel {
 
     /// Compress until the file fits a size the user names, keeping the best
     /// quality that still fits.
+    ///
+    /// Without allowDamage the engine stops at the smallest size that still
+    /// looks like the original; when that misses the target, the toast offers
+    /// to go further.
     func compressToTarget(_ doc: PDFDoc, targetBytes: Int, allowGrayscale: Bool,
-                          stripMetadata: Bool, inPlace: Bool) {
+                          allowDamage: Bool, stripMetadata: Bool, inPlace: Bool) {
         let payload: [String: Any] = [
             "targetBytes": targetBytes,
             "allowGrayscale": allowGrayscale,
+            "allowDamage": allowDamage,
             "removeMetadata": stripMetadata,
         ]
 
@@ -138,7 +143,7 @@ extension AppModel {
                   backing file  \(doc.backingFileURL?.lastPathComponent ?? "none")
                   staged input  \(Diagnostic.size(input.path)) bytes
                   target        \(targetBytes) bytes
-                  greyscale     \(allowGrayscale)   stripMetadata \(stripMetadata)   inPlace \(inPlace)
+                  greyscale     \(allowGrayscale)   allowDamage \(allowDamage)   stripMetadata \(stripMetadata)   inPlace \(inPlace)
                 """)
             let output = destination ?? FileManager.default.temporaryDirectory
                 .appendingPathComponent("riftpdf-target-\(UUID().uuidString).pdf")
@@ -174,8 +179,30 @@ extension AppModel {
             let settings = res["settings"] as? String ?? ""
             let attempts = res["attempts"] as? Int ?? 0
             let note = res["note"] as? String
+            let stoppedSafe = res["stoppedSafe"] as? Bool ?? false
+            let damaged = res["damaged"] as? Bool ?? false
 
-            if hit {
+            if stoppedSafe {
+                self.notify(Toast(kind: .warning,
+                                  title: "Stopped at \(after) to keep the quality",
+                                  detail: (note ?? "") + (destination == nil
+                                      ? " This smaller version is already applied; ⌘Z undoes it." : ""),
+                                  actionTitle: "Shrink further",
+                                  action: { [weak self] in
+                                      self?.compressToTarget(doc, targetBytes: targetBytes,
+                                                             allowGrayscale: allowGrayscale,
+                                                             allowDamage: true,
+                                                             stripMetadata: stripMetadata,
+                                                             inPlace: inPlace)
+                                  }))
+            } else if hit && damaged {
+                var detail = note ?? "\(before) → \(after) · \(settings)"
+                if destination == nil { detail += " — press ⌘S to write it to disk" }
+                self.notify(Toast(kind: .warning, title: "Now \(after), with visible quality loss",
+                                  detail: detail,
+                                  actionTitle: destination != nil ? "Show in Finder" : nil,
+                                  revealURL: destination))
+            } else if hit {
                 var detail = "\(before) → \(after), under your \(target) target"
                 if attempts > 0 { detail += " · \(settings) · \(attempts) passes" }
                 if let note { detail = note }

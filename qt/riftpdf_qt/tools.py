@@ -71,7 +71,11 @@ register(Tool("compress_target", "Compress to a Size", "compress_target",
               "Name the size you need; RiftPDF finds settings that reach it.",
               [Field("targetValue", "Get it under", "float", 500, minimum=1, maximum=100000),
                Field("targetUnit", "Unit", "choice", "KB", [("KB", "KB"), ("MB", "MB")]),
-               Field("allowGrayscale", "Allow greyscale if colour will not fit", "bool", True)],
+               Field("allowDamage", "If it will not fit, shrink further anyway", "bool", False,
+                     hint="Off: stops at the smallest size that still looks like the original. "
+                          "On: keeps going until it fits, and the pages will blur."),
+               Field("allowGrayscale", "Allow greyscale if colour will not fit", "bool", True,
+                     depends_on="allowDamage")],
               confirm="Compress"))
 
 register(Tool("audit_space", "Where the Space Goes", "audit_space",
@@ -435,6 +439,7 @@ def build_payload(tool: Tool, values: dict, input_path: str | None,
     if key == "compress_target":
         unit = values.get("targetUnit", "KB")
         payload["targetBytes"] = int(values["targetValue"] * (1048576 if unit == "MB" else 1024))
+        payload["allowDamage"] = bool(values.get("allowDamage", False))
         payload["allowGrayscale"] = values.get("allowGrayscale", True)
         return payload
 

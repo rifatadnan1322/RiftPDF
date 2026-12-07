@@ -324,6 +324,13 @@ struct ToastView: View {
                 }
                 .buttonStyle(.link)
                 .font(.system(size: 11))
+            } else if let action = toast.action, let title = toast.actionTitle {
+                Button(title) {
+                    withAnimation { app.toast = nil }
+                    action()
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11))
             }
             Button {
                 withAnimation { app.toast = nil }

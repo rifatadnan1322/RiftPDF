@@ -136,6 +136,9 @@ struct Toast: Identifiable, Equatable {
     var detail: String?
     var actionTitle: String?
     var revealURL: URL?
+    /// Run by the toast's button, titled actionTitle, when there is no
+    /// file to reveal.
+    var action: (() -> Void)?
 
     var icon: String {
         switch kind {

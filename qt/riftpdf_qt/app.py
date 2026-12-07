@@ -250,6 +250,7 @@ class MainWindow(QMainWindow):
         self._start(tool, payload)
 
     def _start(self, tool, payload: dict):
+        self._last_payload = payload
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -287,10 +288,29 @@ class MainWindow(QMainWindow):
         summary = self._summarise(tool, result)
         self.status_label.setText(summary)
 
+        if result.get("stoppedSafe") and self._last_payload:
+            # The search stopped where the pages still look like the original.
+            # Going below that is the user's call, so ask rather than assume.
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle(tool.title)
+            box.setText(f"Stopped at {result.get('afterHuman')} to keep the quality.")
+            box.setInformativeText(result.get("note") or "")
+            further = box.addButton("Shrink further", QMessageBox.ButtonRole.AcceptRole)
+            open_it = box.addButton("Open this result", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Close)
+            box.exec()
+            if box.clickedButton() is further:
+                self._start(tool, dict(self._last_payload, allowDamage=True))
+            elif box.clickedButton() is open_it:
+                self.load(result["output"])
+            return
+
         produced = result.get("output") or result.get("outputDir")
         if produced and str(produced).lower().endswith(".pdf") and Path(produced).exists():
+            note = f"\n\n{result['note']}" if result.get("note") else ""
             answer = QMessageBox.question(
-                self, tool.title, f"{summary}\n\nOpen the result now?",
+                self, tool.title, f"{summary}{note}\n\nOpen the result now?",
                 QMessageBox.StandardButton.Open | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Open)
             if answer == QMessageBox.StandardButton.Open:
